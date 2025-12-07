@@ -1,0 +1,344 @@
+
+import argparse
+import os
+import joblib
+from typing import List, Tuple, Dict
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score
+from sklearn.inspection import permutation_importance, PartialDependenceDisplay
+from sklearn.calibration import calibration_curve
+
+# ---------------------------
+# Config / defaults
+# ---------------------------
+DEFAULT_DATA_URL = "https://raw.githubusercontent.com/selva86/datasets/master/PimaIndiansDiabetes.csv"
+RANDOM_STATE_DEFAULT = 42
+TEST_SIZE_DEFAULT = 0.2
+PERM_N_REPEATS = 30
+
+# ---------------------------
+# Utilities: plotting style
+# ---------------------------
+def safe_mpl_setup():
+    """Adjust matplotlib params for legible slide-ready figures."""
+    plt.rcParams.update({
+        'figure.figsize': (8, 5),
+        'axes.titlesize': 13,
+        'axes.labelsize': 11,
+        'xtick.labelsize': 9,
+        'ytick.labelsize': 9,
+        'legend.fontsize': 9
+    })
+
+# ---------------------------
+# Data loading
+# ---------------------------
+def load_data(path: str = None, download_url: str = DEFAULT_DATA_URL) -> pd.DataFrame:
+    """
+    Load CSV from local path or download_url. Standardizes column names and performs light sanity checks.
+
+    Returns:
+        df : pandas.DataFrame
+    """
+    if path:
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Local data path not found: {path}")
+        df = pd.read_csv(path)
+    else:
+        print(f"Downloading dataset from {download_url} ...")
+        df = pd.read_csv(download_url)
+
+    # strip whitespace from column names
+    df.columns = [c.strip() for c in df.columns]
+
+    # rename 'mass' to 'bmi' if needed
+    if 'mass' in df.columns and 'bmi' not in df.columns:
+        df = df.rename(columns={'mass': 'bmi'})
+
+    # normalize target if object
+    if 'diabetes' in df.columns:
+        if df['diabetes'].dtype == object:
+            df['diabetes'] = df['diabetes'].map({'pos': 1, 'neg': 0}).astype(int)
+
+    # quick check - warn if expected columns missing (not raising to allow substitution)
+    expected = {'pregnant', 'glucose', 'pressure', 'triceps', 'insulin', 'bmi', 'pedigree', 'age', 'diabetes'}
+    missing = expected - set(df.columns)
+    if missing:
+        print(f"Warning: dataset missing expected columns: {missing}")
+    return df
+
+# ---------------------------
+# Model pipeline and training
+# ---------------------------
+def build_pipeline(numeric_features: List[str], random_state: int = RANDOM_STATE_DEFAULT):
+    """
+    Build a scikit-learn Pipeline that imputes median values and standard-scales numeric features,
+    then fits a HistGradientBoostingClassifier.
+
+    The ColumnTransformer only transforms numeric_features and drops others (if any).
+    """
+    numeric_transformer = Pipeline(steps=[
+        ('imputer', SimpleImputer(strategy='median')),
+        ('scaler', StandardScaler())
+    ])
+
+    preprocessor = ColumnTransformer(transformers=[
+        ('num', numeric_transformer, numeric_features)
+    ], remainder='drop')
+
+    clf = HistGradientBoostingClassifier(random_state=random_state)
+
+    pipeline = Pipeline(steps=[
+        ('preprocessor', preprocessor),
+        ('clf', clf)
+    ])
+
+    return pipeline
+
+def train_pipeline(df: pd.DataFrame, target_col: str = 'diabetes', test_size: float = TEST_SIZE_DEFAULT,
+                   random_state: int = RANDOM_STATE_DEFAULT) -> Tuple[Pipeline, List[str], pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]:
+    """
+    Train pipeline and return (pipeline, numeric_features, X_train, X_test, y_train, y_test).
+    Uses stratified split to preserve class balance.
+    """
+    if target_col not in df.columns:
+        raise KeyError(f"Target column '{target_col}' not found in dataframe")
+
+    X = df.drop(columns=[target_col])
+    y = df[target_col].astype(int)
+
+    # select numeric features only for simplicity (Pima dataset is numeric)
+    numeric_features = X.select_dtypes(include=[np.number]).columns.tolist()
+    if not numeric_features:
+        raise ValueError("No numeric features detected. Adjust code to handle categorical features.")
+
+    X_train, X_test, y_train, y_test = train_test_split(X[numeric_features], y, test_size=test_size,
+                                                        stratify=y, random_state=random_state)
+    pipeline = build_pipeline(numeric_features, random_state=random_state)
+    pipeline.fit(X_train, y_train)
+
+    return pipeline, numeric_features, X_train, X_test, y_train, y_test
+
+# ---------------------------
+# Evaluation
+# ---------------------------
+def compute_metrics(pipeline: Pipeline, X_test: pd.DataFrame, y_test: pd.Series) -> Dict[str, float]:
+    """
+    Compute standard classification metrics and ROC-AUC (if probability scores available).
+    Returns dictionary of metrics.
+    """
+    y_pred = pipeline.predict(X_test)
+
+    # attempt to get probabilities; fall back to scaled decision_function if necessary
+    try:
+        y_prob = pipeline.predict_proba(X_test)[:, 1]
+    except Exception:
+        try:
+            y_score = pipeline.decision_function(X_test)
+            y_prob = (y_score - y_score.min()) / (y_score.max() - y_score.min())
+        except Exception:
+            y_prob = None
+
+    metrics = {}
+    metrics['accuracy'] = float(accuracy_score(y_test, y_pred))
+    metrics['precision'] = float(precision_score(y_test, y_pred, zero_division=0))
+    metrics['recall'] = float(recall_score(y_test, y_pred, zero_division=0))
+    metrics['f1'] = float(f1_score(y_test, y_pred, zero_division=0))
+    if y_prob is not None:
+        metrics['roc_auc'] = float(roc_auc_score(y_test, y_prob))
+    else:
+        metrics['roc_auc'] = float('nan')
+    return metrics
+
+def calibration_comment(pipeline: Pipeline, X_test: pd.DataFrame, y_test: pd.Series, n_bins: int = 10) -> str:
+    """
+    Simple textual calibration comment based on calibration_curve (mean predicted vs observed per bin).
+    """
+    try:
+        y_prob = pipeline.predict_proba(X_test)[:, 1]
+    except Exception:
+        return "Calibration not available (model lacks probability outputs)."
+
+    prob_true, prob_pred = calibration_curve(y_test, y_prob, n_bins=n_bins, strategy='quantile')
+    diffs = prob_pred - prob_true
+    mean_abs_diff = float(abs(diffs).mean())
+    if mean_abs_diff < 0.05:
+        return f"Model probabilities appear reasonably calibrated (mean abs diff ≈ {mean_abs_diff:.3f})."
+    else:
+        return f"Model probabilities show miscalibration (mean abs diff ≈ {mean_abs_diff:.3f}); consider calibration (Platt scaling / isotonic)."
+
+# ---------------------------
+# Interpretability functions
+# ---------------------------
+def plot_tree_feature_importance(pipeline: Pipeline, feature_names: List[str], out_path: str = "figures/feature_importances_tree.png"):
+    """
+    Plot model.feature_importances_ for tree-based models (if available).
+    Saves the PNG to out_path. Returns out_path or None if not available.
+    """
+    safe_mpl_setup()
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    try:
+        clf = pipeline.named_steps['clf']
+        importances = getattr(clf, 'feature_importances_', None)
+        if importances is None:
+            print("Warning: feature_importances_ not available for this estimator.")
+            return None
+        fi = pd.Series(importances, index=feature_names).sort_values(ascending=True)
+        ax = fi.plot.barh()
+        ax.set_xlabel("Importance (impurity-based)")
+        ax.set_title("Model feature_importances_ (tree-based)")
+        plt.tight_layout()
+        plt.savefig(out_path, dpi=200)
+        plt.close()
+        print(f"Saved tree feature_importances_ to {out_path}")
+        return out_path
+    except Exception as e:
+        print("Error plotting tree feature importances:", e)
+        return None
+
+def plot_permutation_importance(pipeline: Pipeline, X_test: pd.DataFrame, y_test: pd.Series,
+                                feature_names: List[str], out_path: str = "figures/permutation_importance.png",
+                                n_repeats: int = PERM_N_REPEATS, random_state: int = RANDOM_STATE_DEFAULT):
+    """
+    Compute and plot permutation importance on held-out test set.
+    Returns tuple (out_path, result_object).
+    """
+    safe_mpl_setup()
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    print("Computing permutation importance (this may take a while)...")
+    r = permutation_importance(pipeline, X_test, y_test, n_repeats=n_repeats,
+                               random_state=random_state, n_jobs=-1)
+    sorted_idx = r.importances_mean.argsort()
+    means = r.importances_mean[sorted_idx]
+    stds = r.importances_std[sorted_idx]
+    names = np.array(feature_names)[sorted_idx]
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.barh(range(len(names)), means, xerr=stds, align='center')
+    ax.set_yticks(range(len(names)))
+    ax.set_yticklabels(names)
+    ax.set_xlabel("Permutation importance (mean decrease in score)")
+    ax.set_title("Permutation importance (held-out test set)")
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=200)
+    plt.close()
+    print(f"Saved permutation importance to {out_path}")
+    return out_path, r
+
+def plot_pdp_ice(pipeline: Pipeline, X: pd.DataFrame, features: List[str], out_dir: str = "figures/pdp_ice",
+                 one_with_ice_index: int = 0, grid_resolution: int = 100, random_state: int = RANDOM_STATE_DEFAULT):
+    """
+    Create PDP (and ICE overlay for one feature) using PartialDependenceDisplay.from_estimator.
+    Saves one PNG per feature into out_dir. Returns list of saved file paths.
+    """
+    safe_mpl_setup()
+    os.makedirs(out_dir, exist_ok=True)
+    saved_paths = []
+    for i, feat in enumerate(features):
+        fig, ax = plt.subplots(figsize=(8, 5))
+        # use ICE overlay for the specified index (default first)
+        use_kind = 'both' if i == one_with_ice_index else 'average'
+        try:
+            PartialDependenceDisplay.from_estimator(
+                pipeline, X, [feat],
+                kind=use_kind,
+                grid_resolution=grid_resolution,
+                ax=ax,
+                random_state=random_state
+            )
+            title = f"PDP {'+ ICE' if use_kind == 'both' else ''}: {feat}"
+            ax.set_title(title)
+            plt.tight_layout()
+            fp = os.path.join(out_dir, f"pdp_ice_{feat}.png")
+            plt.savefig(fp, dpi=200)
+            plt.close()
+            saved_paths.append(fp)
+            print(f"Saved PDP/ICE for {feat} to {fp}")
+        except Exception as e:
+            print(f"Error plotting PDP for {feat}: {e}")
+            plt.close()
+    return saved_paths
+
+# ---------------------------
+# Main orchestration
+# ---------------------------
+def main(args):
+    # Load data
+    df = load_data(path=args.data_path, download_url=args.data_url)
+
+    # Train pipeline
+    pipeline, numeric_features, X_train, X_test, y_train, y_test = train_pipeline(
+        df, target_col=args.target_col, test_size=args.test_size, random_state=args.random_state
+    )
+
+    # Persist model artifact
+    model_out = args.model_out
+    joblib.dump({'pipeline': pipeline, 'numeric_features': numeric_features}, model_out)
+    print(f"Saved trained pipeline to {model_out}")
+
+    # Evaluation
+    metrics = compute_metrics(pipeline, X_test, y_test)
+    print("\nEvaluation metrics (test set):")
+    for k, v in metrics.items():
+        if isinstance(v, float):
+            print(f"  {k}: {v:.4f}")
+        else:
+            print(f"  {k}: {v}")
+
+    # Calibration quick check
+    cal_text = calibration_comment(pipeline, X_test, y_test)
+    print("\nCalibration check:")
+    print(" ", cal_text)
+
+    # Ensure out_dir exists
+    out_dir = args.out_dir
+    os.makedirs(out_dir, exist_ok=True)
+
+    # Interpretability: tree-based importances (if available)
+    fi_path = os.path.join(out_dir, 'feature_importances_tree.png')
+    plot_tree_feature_importance(pipeline, numeric_features, out_path=fi_path)
+
+    # Permutation importance on held-out numeric features
+    perm_path = os.path.join(out_dir, 'permutation_importance.png')
+    perm_fp, perm_res = plot_permutation_importance(pipeline, X_test, y_test, numeric_features,
+                                                    out_path=perm_path, n_repeats=args.perm_repeats,
+                                                    random_state=args.random_state)
+
+    # PDP + ICE for selected features (prefer clinically meaningful: glucose, bmi, age)
+    candidate_feats = ['glucose', 'bmi', 'age']
+    selected = [f for f in candidate_feats if f in numeric_features]
+    if len(selected) < 3:
+        # fallback: pick up to first 3 numeric features
+        selected = numeric_features[:3]
+    pdp_saved = plot_pdp_ice(pipeline, X_train, selected, out_dir=os.path.join(out_dir, 'pdp_ice'),
+                             one_with_ice_index=0, grid_resolution=100, random_state=args.random_state)
+
+    print("\nInterpretability outputs written to:", out_dir)
+    print("PDP files:", pdp_saved)
+    print("\nTip for PPT: for each figure write one sentence clinicians can act on, and one sentence about limits (correlation, small sample, confounding).")
+
+# ---------------------------
+# CLI
+# ---------------------------
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="End-to-end interpretability script for healthcare dataset.")
+    parser.add_argument('--data-path', type=str, default=None, help="Local CSV path; if provided, used instead of downloading.")
+    parser.add_argument('--data-url', type=str, default=DEFAULT_DATA_URL, help="Download URL for CSV (used if data-path not provided).")
+    parser.add_argument('--out-dir', type=str, default="figures", help="Directory to save figures and outputs.")
+    parser.add_argument('--model-out', type=str, default="model_joblib.pkl", help="Filepath to save trained pipeline (joblib).")
+    parser.add_argument('--random-state', type=int, default=RANDOM_STATE_DEFAULT, help="Random state for reproducibility.")
+    parser.add_argument('--test-size', type=float, default=TEST_SIZE_DEFAULT, help="Fraction of data used for test set.")
+    parser.add_argument('--perm-repeats', type=int, default=PERM_N_REPEATS, help="Number of repeats for permutation importance.")
+    parser.add_argument('--target-col', type=str, default='diabetes', help="Name of the target column in the CSV.")
+    args = parser.parse_args()
+    main(args)
